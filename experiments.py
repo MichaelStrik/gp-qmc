@@ -5,6 +5,8 @@ import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from numbers import Number
+import traceback
+import sys
 
 import numpy as np
 import qmcpy
@@ -97,17 +99,43 @@ class AbstractExperiment(ABC):
         for n in range(N_PROCESSES):
             processes.append(Process(target=self.parallel_worker_interpolate, args=(task_queue, done_queue, input_dim, threadlimit)))
             processes[-1].start()
-        for task in TASKS:
-            ydesign, idx_design_set = done_queue.get()
-            for idx_outdim in range(output_dim):
-                task_queue.put((interpolate, (xdesigns[idx_design_set], ydesign[:,idx_outdim], idx_design_set, idx_outdim)))
-        for idx_design_set, idx_outdim in itertools.product(range(num_designs), range(output_dim)):
-            interpolant, idx_design_set, idx_outdim = done_queue.get()
-            interpolants[idx_design_set, idx_outdim] = interpolant
+        # processes come alive (checked)
+        print("Starting loop.")
+        for task in itertools.chain(TASKS, itertools.product(range(num_designs), range(output_dim))):
+            print("Waiting for result")
+            done = done_queue.get()
+            print("Obtained result", len(done), done[-2:] if len(done) == 3 else done[1], flush=True)
+            try:
+                if len(done) == 2: # TODO this fix is not pretty, may change later
+                    # comes from evaluate_target
+                    ydesign, idx_design_set = done
+                    for idx_outdim in range(output_dim):
+                        task_queue.put((interpolate, (xdesigns[idx_design_set], ydesign[:,idx_outdim], idx_design_set, idx_outdim)))
+                elif len(done) == 3:
+                    interpolant, idx_design_set, idx_outdim = done
+                    interpolants[idx_design_set, idx_outdim] = interpolant
+                else:
+                    raise ValueError("Received bad number of output values from finished task.")
+            except Exception:
+                        traceback.print_exc()
+                        sys.stdout.flush(); sys.stderr.flush()
+                        for p in processes:
+                            p.terminate()
+                        raise
+        print("Exited loop.", flush=True)     
+        #for task in TASKS:
+        #    ydesign, idx_design_set = done_queue.get()
+        #    for idx_outdim in range(output_dim):
+        #        task_queue.put((interpolate, (xdesigns[idx_design_set], ydesign[:,idx_outdim], idx_design_set, idx_outdim)))
+        #for idx_design_set, idx_outdim in itertools.product(range(num_designs), range(output_dim)):
+        #    interpolant, idx_design_set, idx_outdim = done_queue.get()
+        #    interpolants[idx_design_set, idx_outdim] = interpolant
         for process in processes:
             task_queue.put('STOP')
         for process in processes:
-            process.join()
+            process.join(timeout=30)
+            print(process.pid, "alive" if process.is_alive() else f"exit code {process.exitcode}", flush=True)
+        print("Returning interpolants")
         return interpolants
 
     def parallel_worker_interpolate(self, input, output, input_dim, threadlimit):
