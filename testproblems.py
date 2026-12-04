@@ -104,12 +104,15 @@ class TestFunction:
         return np.sqrt(norm_squared)
 
 
-    def __call__(self, x):
+    def __call__(self, x, **kwargs):
         """Returns the test function's value at x.
 
         Args:
             x : np.array
             Input vector. If x is a matrix, each of its rows is interpreted as a single vector.
+
+            **kwargs
+            Ignored. Accepted for compatibility with the target convention of experiments.AbstractExperiment (e.g. threadlimit).
         """
         anchors      = self.anchors
         num_anchors  = self.num_anchors
@@ -254,7 +257,7 @@ class EllipticProblemFE:
         self.bc = bc
         self.Nx = Nx
         # set transform for parametrization of coefficients
-        self.coefficents_type = coefficients_type
+        self.coefficients_type = coefficients_type.lower()
         if type(coefficients_type) == str:
             coefficients_type = coefficients_type.lower()
         if coefficients_type=="uniform":
@@ -293,7 +296,7 @@ class EllipticProblemFE:
         a_y     = 0.0
         for j in range(1,dim+1):
             a_y += y[j-1]*eta(x,j,c,q)
-        if self.transform == "lognormal":
+        if self.coefficients_type == "lognormal":
             return np.exp(a_y)
         return a_star + a_y
     
@@ -349,8 +352,8 @@ class EllipticProblemFE:
         
         fem_coefficients = np.zeros((y_rows, self.Nx))
 
-        def pde_worker(input, output, ydim, Nx, coefficents_type, f, q):
-            elliptic_problem = EllipticProblemFE(ydim, Nx, coefficents_type, f, q)
+        def pde_worker(input, output, ydim, Nx, coefficients_type, f, q):
+            elliptic_problem = EllipticProblemFE(ydim, Nx, coefficients_type, f, q)
             for row_idx, y in iter(input.get, 'STOP'):
                 sol = elliptic_problem.solve(y)
                 coefficients = np.array(sol.x)
@@ -363,7 +366,7 @@ class EllipticProblemFE:
         for task in TASKS:
             task_queue.put(task)
         for n in range(N_PROCESSES):
-            processes.append(Process(target=pde_worker, args=(task_queue, done_queue, self.dim, self.Nx, self.coefficents_type, self.f, self.q)))
+            processes.append(Process(target=pde_worker, args=(task_queue, done_queue, self.dim, self.Nx, self.coefficients_type, self.f, self.q)))
             processes[-1].start()
         for task in TASKS:
             row_idx, coefs = done_queue.get()
