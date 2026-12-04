@@ -3,6 +3,7 @@ import time
 from os import cpu_count
 import pickle
 from abc import ABC, abstractmethod
+from typing import override
 from collections.abc import Callable
 from numbers import Number
 import traceback
@@ -17,6 +18,13 @@ from kernels import UnanchoredSobolevKernel, AnchoredSobolevKernel
 from interpolant import KernelInterpolant
 from testproblems import TestFunction, EllipticProblemQOI, EllipticProblemFE
 from utils import worker, get_touchard_polynomial
+
+
+class WorkerError:
+    """Sent through the result queue by a worker process whose task raised an exception. Carries the formatted traceback."""
+    def __init__(self, traceback_str):
+        self.traceback_str = traceback_str
+
 
 
 class AbstractExperiment(ABC):
@@ -35,11 +43,20 @@ class AbstractExperiment(ABC):
             A class implementing a kernel.
         target_class : class
             A callable class implementing a target function to be interpolated.
+        scalar_target : bool
+            Declares the output convention of the targets returned by instantiate_target. If True, target(x) returns an array of
+            shape (n,) and output_dim must be 1. If False, target(x) returns an array of shape (n, output_dim). The output is
+            validated against this declaration in evaluate_target, never inferred.
+
+    Target convention:
+        A target returned by instantiate_target is called as target(x, threadlimit=...) with x of shape (n, input_dim). It must accept
+        keyword arguments (it may ignore them) and return an array of the shape declared by scalar_target.
     """
-    def __init__(self, experiment_data=None, error_length=1):
+    def __init__(self, experiment_data=None, error_length=1, scalar_target=False):
         self.experiment_data = experiment_data
-        self.error_length = error_length
-        self.errors       = None
+        self.error_length  = error_length
+        self.scalar_target = scalar_target
+        self.errors        = None
 
     @abstractmethod
     def instantiate_kernel(self, input_dim):
@@ -48,8 +65,29 @@ class AbstractExperiment(ABC):
     
     @abstractmethod
     def instantiate_target(self, input_dim, output_dim):
-        """Instantiates the target for a given dimension dim. This method can be overriden for adaption to the specific interface of target_class."""
+        """
+        Instantiates the target for a given dimension dim. This method can be overriden for adaption to the specific interface of target_class.
+        The returned target must follow the target convention described in the class docstring.
+        """
         pass
+
+    def evaluate_target(self, target, xdesign, output_dim, **kwargs):
+        """
+        Evaluates target at xdesign and returns an array of shape (n, output_dim), where n = len(xdesign).
+
+        The output shape is validated against self.scalar_target and a ValueError is raised on any mismatch.
+        """
+        n = len(xdesign)
+        ydesign = np.asarray(target(xdesign, **kwargs))
+        if self.scalar_target:
+            if output_dim != 1:
+                raise ValueError(f"scalar_target is True, but output_dim is {output_dim} (must be 1).")
+            if ydesign.shape != (n,):
+                raise ValueError(f"scalar_target is True, so the target must return shape ({n},), but it returned shape {ydesign.shape}.")
+            return ydesign[:, np.newaxis]
+        if ydesign.shape != (n, output_dim):
+            raise ValueError(f"scalar_target is False, so the target must return shape ({n}, {output_dim}), but it returned shape {ydesign.shape}.")
+        return ydesign
 
     @abstractmethod
     def determine_output_dim(self, input_dim):
@@ -85,29 +123,29 @@ class AbstractExperiment(ABC):
             threadlimit = cpu_count()
         task_queue = Queue()
         done_queue = Queue()
-        def evaluate_target(target, kernel, xdesign, idx_design_set, **kwargs):
-            ydesign = target(xdesign, **kwargs)
+        def evaluate_target_task(target, kernel, xdesign, idx_design_set, **kwargs):
+            ydesign = self.evaluate_target(target, xdesign, output_dim, **kwargs)
             return ydesign, idx_design_set
         def interpolate(target, kernel, xdesign, ydesign, idx_design_set, idx_outdim, **kwargs):
             interpolant = KernelInterpolant(kernel, kernel.d, xdesign, ydesign)
             interpolant.build_interpolant(**kwargs)
             return interpolant, idx_design_set, idx_outdim
         processes = []
-        TASKS = [(evaluate_target, (xdesign, idx_design_set)) for (idx_design_set, xdesign) in enumerate(xdesigns)]
+        TASKS = [(evaluate_target_task, (xdesign, idx_design_set)) for (idx_design_set, xdesign) in enumerate(xdesigns)]
         for task in TASKS:
             task_queue.put(task)
         for n in range(N_PROCESSES):
             processes.append(Process(target=self.parallel_worker_interpolate, args=(task_queue, done_queue, input_dim, threadlimit)))
             processes[-1].start()
         # processes come alive (checked)
-        print("Starting loop.")
         for task in itertools.chain(TASKS, itertools.product(range(num_designs), range(output_dim))):
-            print("Waiting for result")
             done = done_queue.get()
-            print("Obtained result", len(done), done[-2:] if len(done) == 3 else done[1], flush=True)
+            # print("Obtained result", len(done), done[-2:] if len(done) == 3 else done[1], flush=True)
             try:
+                if isinstance(done, WorkerError):
+                    raise RuntimeError(f"A worker process failed with the following traceback:\n{done.traceback_str}")
                 if len(done) == 2: # TODO this fix is not pretty, may change later
-                    # comes from evaluate_target
+                    # comes from evaluate_target_task
                     ydesign, idx_design_set = done
                     for idx_outdim in range(output_dim):
                         task_queue.put((interpolate, (xdesigns[idx_design_set], ydesign[:,idx_outdim], idx_design_set, idx_outdim)))
@@ -121,8 +159,7 @@ class AbstractExperiment(ABC):
                         sys.stdout.flush(); sys.stderr.flush()
                         for p in processes:
                             p.terminate()
-                        raise
-        print("Exited loop.", flush=True)     
+                        raise     
         #for task in TASKS:
         #    ydesign, idx_design_set = done_queue.get()
         #    for idx_outdim in range(output_dim):
@@ -133,9 +170,8 @@ class AbstractExperiment(ABC):
         for process in processes:
             task_queue.put('STOP')
         for process in processes:
-            process.join(timeout=30)
-            print(process.pid, "alive" if process.is_alive() else f"exit code {process.exitcode}", flush=True)
-        print("Returning interpolants")
+            process.join(timeout=10) # TODO terminate processes processes not terminating
+            # print(process.pid, "alive" if process.is_alive() else f"exit code {process.exitcode}", flush=True)
         return interpolants
 
     def parallel_worker_interpolate(self, input, output, input_dim, threadlimit):
@@ -143,8 +179,13 @@ class AbstractExperiment(ABC):
         kernel = self.instantiate_kernel(input_dim)
         kwargs = {'threadlimit':threadlimit}
         for func, args in iter(input.get, 'STOP'):
-            args = (target, kernel) + args
-            result = func(*args, **kwargs)
+            try:
+                args = (target, kernel) + args
+                result = func(*args, **kwargs)
+            except Exception:
+                # report the failure to the main process instead of dying silently, which would leave it blocked on output.get()
+                output.put(WorkerError(traceback.format_exc()))
+                return
             output.put(result)
 
     def run_experiment(self):
@@ -154,16 +195,16 @@ class AbstractExperiment(ABC):
         Ndesign_list = exp_data.get('Ndesign_list')
         self.errors = np.empty((len(dim_list), len(Ndesign_list), self.error_length))
         # experiment logic
-        for input_dim in dim_list:
+        for idx_idim, input_dim in enumerate(dim_list):
             print(f"\tdim {input_dim}")
-            for n in Ndesign_list:
+            for idx_n, n in enumerate(Ndesign_list):
                 print(f"\t\tn {n}")
                 design = self.construct_design(n, input_dim)
                 timestamp=time.time()
                 interpolants = self.construct_interpolant(design, input_dim)
                 print(f"\t\tBuilt interpolants after {(time.time() - timestamp):.1f}s.")
                 timestamp=time.time()
-                self.errors[input_dim, n] = self.compute_error(interpolants, input_dim)
+                self.errors[idx_idim, idx_n] = self.compute_error(interpolants, input_dim)
                 print(f"\t\tSampled errors after {(time.time() - timestamp):.1f}s.")
 
     def obtain_result(self):
@@ -174,6 +215,53 @@ class AbstractExperiment(ABC):
         """
         self.experiment_data["error_data"] = self.errors
         return self.experiment_data
+
+
+
+class AbstractQMCPointProdWeightExperiment(AbstractExperiment):
+    def __init__(self, experiment_data, error_length=1, scalar_target=False):
+        super().__init__(experiment_data, error_length, scalar_target)
+        self.type_design_points = experiment_data.get("type_design_points")
+        self.num_design_shifts  = experiment_data.get("num_design_shifts")
+
+    @abstractmethod
+    def kernel_prodweights(self, input_dim):
+        pass
+
+    def instantiate_kernel(self, input_dim):
+        """Returns a kernel instance for a given dimension dim."""
+        prod_weights = self.kernel_prodweights(input_dim)
+        return self.kernel_class(input_dim, weights_dimension=prod_weights)
+
+    def construct_design(self, n : int, dim : int):
+        """
+        Returns a collection of self.num_design_shifts many sets of design points of the type self.type_design_points.
+        
+        The type self.type_design_points can be one of 'mc' (Monte Carlo), 'lattice' (QMC/lattice) and 'digital_net' (QMC/digital net).
+        The name self.num_design_shifts suggests that the code is used with lattices, but but several sets of design points could also 
+        be generated with digital nets and Monte Carlo points with different meanings (see qmcpy documentation for digital nets). 
+        Args:
+            n   : Number of points to construct. For lattices and digital nets, n must be a power of 2.
+            dim : Dimension of the points constructed.
+        Returns:
+            design : Array of design points. The first index differentiates sets of design points, the second index points and the third index components.
+        """
+        type_design_points = self.type_design_points.lower()
+        if type_design_points not in ['lattice', 'digital_net', 'mc']:
+            raise TypeError("Unknown type of design points. self.type_design_points must be one of ['lattice', 'digital_net', 'mc'].")
+        # lattice
+        if type_design_points == 'lattice':
+            lattice = qmcpy.Lattice(dimension=dim, replications=self.num_design_shifts)
+            design = lattice(n)
+        # digital net
+        elif type_design_points == 'digital_net':
+            digital_net = qmcpy.DigitalNetB2(dimension=dim, replications=self.num_design_shifts)
+            design = digital_net(n)
+        # monte carlo
+        elif type_design_points == 'mc':
+            rng = np.random.default_rng()
+            design = rng.uniform(0, 1, size=(self.num_design_shifts, n, dim))
+        return design
 
 
 
@@ -322,13 +410,15 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
                 sum_energy_err_local = 0
                 # compute errors to FEM solutions
                 for idx, point in enumerate(errsample_point_subset):
-                    L2_err, energy_err = target.error_to_fem(point, dofs_interp[idx,:],threadlimit=1)
-                    sum_L2_err_local += self.psi(point, alpha)*L2_err
-                    sum_energy_err_local += self.psi(point, alpha)*energy_err
-                output.put(sum_L2_err_local, sum_energy_err_local)
+                    L2_err, energy_err = target.error_to_fem(point, dofs_interp[idx,:])
+                    sum_L2_err_local += self.psi(target.transform(point), alpha)*L2_err
+                    sum_energy_err_local += self.psi(target.transform(point), alpha)*energy_err
+                ret = (sum_L2_err_local, sum_energy_err_local)
+                output.put(ret)
         N_PROCESSES = cpu_count()
         for i in range(N_PROCESSES):
             processes.append(Process(target=qmc_worker, args = (task_queue, done_queue)))
+            processes[-1].start()
         # allocate
         Qsa_L2      = np.zeros(num_design_shifts) # shift-average QMC rules
         Qsa_energy  = np.zeros(num_design_shifts)
@@ -351,14 +441,112 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
                 Q_energy[err_shift] = np.sum(energy_local_sums)/num_error_samples
             Qsa_L2[des_shift]     = np.mean(Q_L2)
             Qsa_energy[des_shift] = np.mean(Q_energy)
+        for n in range(N_PROCESSES):
+            task_queue.put('STOP')
+        for process in processes:
+            process.join(timeout=10)
+            # print(process.pid, "alive" if process.is_alive() else f"exit code {process.exitcode}", flush=True)
         # compute design-shift-averages of the QMC-estimated error norms
         L2_desshift_avg     = np.mean(Qsa_L2)
         energy_desshift_avg = np.mean(Qsa_energy)
-        return L2_desshift_avg, energy_desshift_avg
+        return np.sqrt(L2_desshift_avg), np.sqrt(energy_desshift_avg)
+
+
+
+class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
+    """
+    Interpolation of random linear combinations of kernel functions (TestFunction). For every dimension, num_test_functions
+    random test functions are drawn and the (normalised, shift-averaged) L2 error is averaged over them.
+
+    The test functions are drawn once in the main process and stored in self._current_target, which instantiate_target returns.
+    This guarantees that the worker processes and compute_error all see the same (randomly drawn) target.
+    """
+    def __init__(self, experiment_data):
+        # TestFunction returns shape (n,)
+        super().__init__(experiment_data, error_length=1, scalar_target=True)
+        self.num_anchors        = experiment_data.get("num_anchors")
+        self.num_test_functions = experiment_data.get("num_test_functions")
+        self.weights_decay      = experiment_data.get("weights_decay")
+        self.num_error_shifts   = experiment_data.get("num_error_shifts", 10)
+        self.error_samples      = experiment_data.get("error_samples", 10) # log2 of number of error samples
+        if type(experiment_data["kernel_class"]) is str:
+            kernel_dict = {"UnanchoredSobolevKernel":UnanchoredSobolevKernel, "AnchoredSobolevKernel":AnchoredSobolevKernel}
+            experiment_data["kernel_class"] = kernel_dict[experiment_data["kernel_class"]]
+        self.kernel_class = experiment_data.get("kernel_class")
+        self.errors_per_target = None
+        self._current_target   = None
+
+    def kernel_prodweights(self, input_dim):
+        return [1/j**self.weights_decay for j in range(1, input_dim+1)]
+
+    def instantiate_target(self, input_dim, output_dim):
+        """Returns the test function currently under consideration, as set by run_experiment."""
+        if self._current_target is None:
+            raise RuntimeError("No current target set. Targets are drawn in run_experiment and must not be re-drawn per process.")
+        return self._current_target
+
+    def determine_output_dim(self, input_dim):
+        """ Returns an output dimension based on input_dim. """
+        return 1
+
+    def compute_error(self, interpolants, input_dim):
+        """Returns the design-shift-averaged L2 error, normalised by the kernel norm of the target."""
+        target = self._current_target
+        norm = target.kernel_norm()
+        errors_squared = [
+            interpolants[des_shift, 0].error_L2squared(target, 2**int(self.error_samples), qmc_shifts=self.num_error_shifts, normalisation=norm)
+            for des_shift in range(interpolants.shape[0])
+            ]
+        return np.sqrt(np.mean(errors_squared))
+
+    @override
+    def run_experiment(self):
+        dim_list     = self.experiment_data.get('dim_list')
+        Ndesign_list = self.experiment_data.get('Ndesign_list')
+        T = self.num_test_functions
+        self.errors_per_target = np.empty((len(dim_list), len(Ndesign_list), T, self.error_length))
+        try:
+            for idx_idim, input_dim in enumerate(dim_list):
+                print(f"\tdim {input_dim}")
+                # draw the test functions once per dimension, reuse them for all n
+                kernel  = self.instantiate_kernel(input_dim)
+                targets = [TestFunction(kernel, input_dim, self.num_anchors) for _ in range(T)]
+                for idx_n, n in enumerate(Ndesign_list):
+                    print(f"\t\tn {n}")
+                    timestamp = time.time()
+                    design = self.construct_design(n, input_dim) # shared by all test functions
+                    for idx_t, target in enumerate(targets):
+                        self._current_target = target
+                        interpolants = self.construct_interpolant(design, input_dim)
+                        self.errors_per_target[idx_idim, idx_n, idx_t] = self.compute_error(interpolants, input_dim)
+                    print(f"\t\tFinished {T} test functions after {(time.time() - timestamp):.1f}s.")
+        finally:
+            self._current_target = None
+        self.errors = np.mean(self.errors_per_target, axis=2)
+
+    @override
+    def obtain_result(self):
+        self.experiment_data["error_data_per_target"] = self.errors_per_target
+        return super().obtain_result()
+
+
+
+class Experiment_KernelCombinationsPosteriorVariance(Experiment_KernelCombinations):
+    def __init__(self, experiment_data):
+        super().__init__(experiment_data)
+
+    
+
 
 
 def run_feminterpolation_experiment_new(exp_data):
     experiment = Experiment_FEMWeightedNorm(exp_data)
+    experiment.run_experiment()
+    return experiment.obtain_result()
+
+
+def run_kernelcombinations_experiment(exp_data):
+    experiment = Experiment_KernelCombinations(exp_data)
     experiment.run_experiment()
     return experiment.obtain_result()
 
