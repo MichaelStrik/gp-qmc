@@ -13,6 +13,7 @@ import numpy as np
 import qmcpy
 from scipy.special import zeta
 from multiprocess import Process, Queue
+from threadpoolctl import threadpool_limits
 
 from kernels import UnanchoredSobolevKernel, AnchoredSobolevKernel
 from interpolant import KernelInterpolant
@@ -400,21 +401,22 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
         task_queue = Queue()
         done_queue = Queue()
         def qmc_worker(input, output):
-            target = self.instantiate_target(input_dim, self.determine_output_dim(input_dim))
-            for interpolants, errsample_point_subset in iter(input.get, 'STOP'):
-                # evaluate interpolants to obtain degree of freedom vectors
-                dofs_interp = np.empty((len(errsample_point_subset), len(interpolants)))
-                for idx, interpolant in enumerate(interpolants):
-                    dofs_interp[:,idx] = interpolant(errsample_point_subset)
-                sum_L2_err_local = 0
-                sum_energy_err_local = 0
-                # compute errors to FEM solutions
-                for idx, point in enumerate(errsample_point_subset):
-                    L2_err, energy_err = target.error_to_fem(point, dofs_interp[idx,:])
-                    sum_L2_err_local += self.psi(target.transform(point), alpha)*L2_err
-                    sum_energy_err_local += self.psi(target.transform(point), alpha)*energy_err
-                ret = (sum_L2_err_local, sum_energy_err_local)
-                output.put(ret)
+            with threadpool_limits(limits=1):
+                target = self.instantiate_target(input_dim, self.determine_output_dim(input_dim))
+                for des_shift, errsample_point_subset in iter(input.get, 'STOP'):
+                    # evaluate interpolants to obtain degree of freedom vectors
+                    dofs_interp = np.empty((len(errsample_point_subset), len(interpolants[des_shift,:])))
+                    for idx, interpolant in enumerate(interpolants[des_shift,:]):
+                        dofs_interp[:,idx] = interpolant(errsample_point_subset)
+                    sum_L2_err_local = 0
+                    sum_energy_err_local = 0
+                    # compute errors to FEM solutions
+                    for idx, point in enumerate(errsample_point_subset):
+                        L2_err, energy_err = target.error_to_fem(point, dofs_interp[idx,:])
+                        sum_L2_err_local += self.psi(target.transform(point), alpha)*L2_err
+                        sum_energy_err_local += self.psi(target.transform(point), alpha)*energy_err
+                    ret = (sum_L2_err_local, sum_energy_err_local)
+                    output.put(ret)
         N_PROCESSES = cpu_count()
         for i in range(N_PROCESSES):
             processes.append(Process(target=qmc_worker, args = (task_queue, done_queue)))
@@ -433,7 +435,7 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
                 errsample_point_set = errsample_point_sets[err_shift]
                 errsample_point_subsets = np.array_split(errsample_point_set, N_PROCESSES)
                 for i in range(N_PROCESSES):
-                    task_queue.put((interpolants[des_shift,:], errsample_point_subsets[i]))
+                    task_queue.put((des_shift, errsample_point_subsets[i]))
                 for i in range(N_PROCESSES):
                     L2_local_sums[i], energy_local_sums[i] = done_queue.get()
                 # compute shift-average QMC rule
@@ -693,16 +695,31 @@ def errorsFEM(interpolants: np.array, Nsamples, Nx, transform, f:Callable, q, me
     Q_energy_shifted = np.zeros(qmc_shifts)
 
     def worker_error_to_fem(input, output, ydim, Nx, transform, f, q):
-            elliptic_problem = EllipticProblemFE(ydim, Nx, transform, f, q)
-            for pts, coefs in iter(input.get, 'STOP'):
-                assert(pts.shape[0] == coefs.shape[0])
-                Q_L2_local = 0
-                Q_energy_local = 0
-                for y, coef_interp in zip(pts,coefs):
-                    L2error, energy_error = elliptic_problem.error_to_fem(y, coef_interp)
-                    Q_L2_local += L2error
-                    Q_energy_local += energy_error
-                output.put((Q_L2_local, Q_energy_local))
+        def psi(y, alpha):
+            """
+            Product weight function psi(y) = prod_j exp(-alpha_j * |y_j|) = exp(-sum_j alpha_j * |y_j|). Intended for a weighted function norm on the stochastic domain.
+    
+            Args:
+                y     : array of shape (n, s), row i is a point in R^s
+                alpha : array of shape (s,), with 0 < alpha_min <= alpha_j <= alpha_max
+            Returns: array of shape (n,)
+            """
+            y = np.asarray(y, dtype=float)
+            alpha = np.asarray(alpha, dtype=float)
+            return np.exp(-np.abs(y)@alpha)
+        elliptic_problem = EllipticProblemFE(ydim, Nx, transform, f, q)
+        c = EllipticProblemFE.c
+        b = np.array([c*j**(-q) for j in range(1, ydim+1)])
+        alpha = np.maximum(b, 0.01*np.ones_like(b))
+        for pts, coefs in iter(input.get, 'STOP'):
+            assert(pts.shape[0] == coefs.shape[0])
+            Q_L2_local = 0
+            Q_energy_local = 0
+            for y, coef_interp in zip(pts,coefs):
+                L2error, energy_error = elliptic_problem.error_to_fem(y, coef_interp)
+                Q_L2_local += L2error#*psi(y, alpha)
+                Q_energy_local += energy_error#*psi(y, alpha)
+            output.put((Q_L2_local, Q_energy_local))
     N_PROCESSES = cpu_count()-1
     task_queue = Queue()
     done_queue = Queue()

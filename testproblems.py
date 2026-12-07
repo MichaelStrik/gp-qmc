@@ -278,6 +278,13 @@ class EllipticProblemFE:
         # formulation
         self.a = self.a_diff*ufl.dot(ufl.grad(self.u), ufl.grad(self.v)) * ufl.dx
         self.L = self.f_ufl * self.v * ufl.dx
+        self.linear_problem = LinearProblem(
+                    self.a,
+                    self.L,
+                    bcs=[self.bc],
+                    petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
+                    petsc_options_prefix="Poisson",
+        )
         # error computation
         self.u_h    = fem.Function(V) # fem solution
         self.u_hn   = fem.Function(V) # surrogate/interpolated solution
@@ -317,16 +324,9 @@ class EllipticProblemFE:
         y = self.transform(y)
         self.a_diff.interpolate(lambda x: self.a_diff_fun(x,y))
 
-        # assemble & solve
-        problem = LinearProblem(
-            self.a,
-            self.L,
-            bcs=[self.bc],
-            petsc_options={"ksp_type": "preonly", "pc_type": "lu"},
-            petsc_options_prefix="Poisson",
-        )
-        problem.solve()
-        return problem
+        linear_problem = self.linear_problem
+        linear_problem.solve()
+        return linear_problem
 
     def error_to_fem(self, y, dof_coefficients):
         self.u_h.interpolate(self.solve(y).u)           # solve pde. interpolation is exact
