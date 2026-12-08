@@ -465,12 +465,22 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
     """
     def __init__(self, experiment_data):
         # TestFunction returns shape (n,)
-        super().__init__(experiment_data, error_length=1, scalar_target=True)
+        self.error_criterion    = experiment_data.get("error_criterion").lower() # must be one of ["L2", "sup_pvar"]
+        if self.error_criterion.upper() == "L2":
+            error_length=1
+        elif self.error_criterion.lower() == "sup_pvar":
+            error_length=2
+        else:
+            raise NotImplementedError("Unknown error criterion.")
+        super().__init__(experiment_data, error_length=error_length, scalar_target=True)
         self.num_anchors        = experiment_data.get("num_anchors")
         self.num_test_functions = experiment_data.get("num_test_functions")
         self.weights_decay      = experiment_data.get("weights_decay")
         self.num_error_shifts   = experiment_data.get("num_error_shifts", 10)
         self.error_samples      = experiment_data.get("error_samples", 10) # log2 of number of error samples
+        self.alpha              = experiment_data.get("alpha")
+        if self.alpha <= 0 or self.alpha >1/2:
+            raise ValueError("alpha must be in (0,1/2].")
         if type(experiment_data["kernel_class"]) is str:
             kernel_dict = {"UnanchoredSobolevKernel":UnanchoredSobolevKernel, "AnchoredSobolevKernel":AnchoredSobolevKernel}
             experiment_data["kernel_class"] = kernel_dict[experiment_data["kernel_class"]]
@@ -492,14 +502,80 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
         return 1
 
     def compute_error(self, interpolants, input_dim):
-        """Returns the design-shift-averaged L2 error, normalised by the kernel norm of the target."""
-        target = self._current_target
-        norm = target.kernel_norm()
-        errors_squared = [
-            interpolants[des_shift, 0].error_L2squared(target, 2**int(self.error_samples), qmc_shifts=self.num_error_shifts, normalisation=norm)
-            for des_shift in range(interpolants.shape[0])
-            ]
-        return np.sqrt(np.mean(errors_squared))
+        """Returns one of two error types, as specified by self.error_criterion."""
+        if self.error_criterion == "l2":
+            target = self._current_target
+            norm = target.kernel_norm()
+            errors_squared = [
+                interpolants[des_shift, 0].error_L2squared(target, 2**int(self.error_samples), qmc_shifts=self.num_error_shifts, normalisation=norm)
+                for des_shift in range(interpolants.shape[0])
+                ]
+            return np.sqrt(np.mean(errors_squared))
+        elif self.error_criterion == "sup_pvar":
+            return self.error_posterior_variance(interpolants, input_dim)
+    
+    def error_posterior_variance(self, interpolants, input_dim):
+        # generate qmc points sets. one for each error shift
+        num_design_shifts = self.num_design_shifts
+        num_error_shifts = self.num_error_shifts
+        num_error_samples = 2**int(self.experiment_data.get("error_samples"))
+        errsample_point_sets = qmcpy.Lattice(dimension=input_dim, replications=self.num_error_shifts)(num_error_samples, warn=False)
+        # pull points to [alpha,1-alpha]^s
+        errsample_point_sets = errsample_point_sets*(1-2*self.alpha) 
+        errsample_point_sets += self.alpha
+        # prepare parallel computing
+        processes = []
+        task_queue = Queue()
+        done_queue = Queue()
+        def qmc_worker(input, output):
+            with threadpool_limits(limits=1):
+                target = self.instantiate_target(input_dim, self.determine_output_dim(input_dim))
+                for des_shift, errsample_point_subset in iter(input.get, 'STOP'):
+                    sup_local = 0
+                    sum_L2_pvar_local = 0
+                    # compute errors
+                    for idx, point in enumerate(errsample_point_subset):
+                        err  = np.abs(target(point) - interpolants[des_shift,0](point))
+                        sup_local = np.maximum(sup_local, err)
+                        pvar = interpolants[des_shift,0].posterior_variance(point)
+                        sum_L2_pvar_local += pvar
+                    ret = (sup_local, sum_L2_pvar_local)
+                    output.put(ret)
+        N_PROCESSES = cpu_count()
+        for i in range(N_PROCESSES):
+            processes.append(Process(target=qmc_worker, args = (task_queue, done_queue)))
+            processes[-1].start()
+        # allocate
+        Qsa_L2pvar  = np.zeros(num_design_shifts) # shift-average QMC rules
+        sup_sh      = np.zeros(num_design_shifts)
+        Q_L2pvar    = np.zeros(num_error_shifts)     # QMC rules
+        sup         = np.zeros(num_error_shifts)
+        L2pvar_local_sums   = np.zeros(N_PROCESSES) # a worker's contribution to a QMC rule
+        sup_locals          = np.zeros(N_PROCESSES) # is stored here
+        # compute
+        for des_shift in range(num_design_shifts):
+            for err_shift in range(num_error_shifts):
+                # apply qmc rule
+                errsample_point_set = errsample_point_sets[err_shift]
+                errsample_point_subsets = np.array_split(errsample_point_set, N_PROCESSES)
+                for i in range(N_PROCESSES):
+                    task_queue.put((des_shift, errsample_point_subsets[i]))
+                for i in range(N_PROCESSES):
+                    sup_locals[i], L2pvar_local_sums[i] = done_queue.get()
+                # sup and shifted QMC rule
+                Q_L2pvar[err_shift] = np.sum(L2pvar_local_sums)/num_error_samples
+                sup[err_shift]      = np.max(sup_locals)
+            Qsa_L2pvar[des_shift]   = np.mean(Q_L2pvar)
+            sup_sh[des_shift]       = np.max(sup)
+        for n in range(N_PROCESSES):
+            task_queue.put('STOP')
+        for process in processes:
+            process.join(timeout=10)
+            # print(process.pid, "alive" if process.is_alive() else f"exit code {process.exitcode}", flush=True)
+        # compute design-shift-averages of the QMC-estimated error norms
+        L2pvar_desshift_avg     = np.mean(Qsa_L2pvar)
+        sup_desshift_avg = np.mean(np.square(sup_sh))
+        return np.sqrt(L2pvar_desshift_avg), np.sqrt(sup_desshift_avg)
 
     @override
     def run_experiment(self):
@@ -530,14 +606,6 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
     def obtain_result(self):
         self.experiment_data["error_data_per_target"] = self.errors_per_target
         return super().obtain_result()
-
-
-
-class Experiment_KernelCombinationsPosteriorVariance(Experiment_KernelCombinations):
-    def __init__(self, experiment_data):
-        super().__init__(experiment_data)
-
-    
 
 
 

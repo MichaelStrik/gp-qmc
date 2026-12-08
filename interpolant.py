@@ -48,8 +48,14 @@ class KernelInterpolant:
         self.ydesign = ydesign
         
         self.condition_number = None
-        self.alpha = None
+        self.alpha  = None
+        self._K     = None
 
+    @property
+    def K(self):
+        if self._K is None:
+            self._K = self.kernel(self.xdesign[:,np.newaxis,:], self.xdesign[np.newaxis,:,:])
+        return self._K
 
     def generate_design_points(self, Ndesign, method='lattice', **kwargs):
         """Chooses design points according to the given method.
@@ -83,10 +89,9 @@ class KernelInterpolant:
 
 
     def build_interpolant(self, threadlimit=cpu_count()):
-        """Builds the kernel based interpolant.
-        """ 
+        """Builds the kernel based interpolant."""
         with threadpool_limits(limits=min(cpu_count(),threadlimit)):
-            K = self.kernel(self.xdesign[:,np.newaxis,:], self.xdesign[np.newaxis,:,:])
+            K = self.K
             self.condition_number = np.linalg.cond(K)
             alpha = np.linalg.solve(K,self.ydesign)
         self.alpha = alpha
@@ -114,6 +119,14 @@ class KernelInterpolant:
         yeval = Keval@(self.alpha)
 
         return yeval
+
+
+    def posterior_variance(self, xeval):
+        K_XX = self.K # matrix
+        k_xevalX  = self.kernel(xeval, self.xdesign[np.newaxis,:,:]) # vector
+        k_xevalX  = k_xevalX.flatten()
+        c    = np.linalg.solve(K_XX, k_xevalX)
+        return self.kernel(xeval, xeval) - np.inner(c, k_xevalX)
     
 
     def native_norm(self):
