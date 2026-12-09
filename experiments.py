@@ -266,7 +266,7 @@ class AbstractQMCPointProdWeightExperiment(AbstractExperiment):
 
 
 
-class Experiment_FEMWeightedNorm(AbstractExperiment):
+class Experiment_FEMWeightedNorm(AbstractQMCPointProdWeightExperiment):
     r"""
     Implements an experiment for the interpolation of finite element solutions of the PDE-class EllipticProblemFE.
 
@@ -277,20 +277,10 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
     """
     def __init__(self, experiment_data):
         super().__init__(experiment_data, error_length=2)
-        self.type_design_points = experiment_data.get("type_design_points")
-        self.num_design_shifts = experiment_data.get("num_design_shifts")
         # weights
-        weights_decay = experiment_data.get("weights_decay")
-        if isinstance(weights_decay, Number):
-            weights_decay = (weights_decay, weights_decay)
-        elif type(weights_decay) not in [tuple, list, np.ndarray]:
-            raise TypeError(  
-                'Type of weights_decay needs to be one of [tuple, list, np.ndarray]. Hint: It should contain a single number containing ' \
-                'the decay or a pair of two numbers, the first specifying the decay of weights in the problem and analogously the second ' \
-                'one in the method.'
-                )
-        self.product_weights_decay_target       = weights_decay[0]
-        self.product_weights_decay_interpolant  = weights_decay[1]
+        self.product_weights_decay_target       = experiment_data["product_weights_decay_target"]
+        self.product_weights_decay_interpolant  = experiment_data["product_weights_decay_interpolant"]
+        self.product_weights_const_interpolant  = experiment_data["product_weights_const_interpolant"]
         # target
         self.target_class = EllipticProblemFE
         self.stochastic_transform = experiment_data.get("stochastic_transform")
@@ -302,16 +292,7 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
             experiment_data["kernel_class"] = kernel_dict[kernel_name]
         self.kernel_class = experiment_data.get("kernel_class")
         # error
-        self.num_design_shifts  = experiment_data.get("num_design_shifts")
         self.num_error_shifts   = experiment_data.get("num_error_shifts")
-
-    def instantiate_kernel(self, input_dim):
-        """Returns a kernel instance for a given dimension dim. This method can be overriden for adaption to the specific interface of kernel_class."""
-        # extract weights
-        # pass over weight to constructor of kernel class
-        q = self.product_weights_decay_interpolant
-        prod_weights = self.prod_weights(input_dim, q)
-        return self.kernel_class(input_dim, weights_dimension=prod_weights)
 
     def instantiate_target(self, input_dim, output_dim):
         """Returns a target instance for a given dimension dim. This method can be overriden for adaption to the specific interface of target_class."""
@@ -326,44 +307,16 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
         a_min = 1-c/np.sqrt(6)*zeta(q)
         return c*j**(-q)/(np.sqrt(6)*a_min)
     
-    def prod_weights(self, dim, q):
+    def kernel_prodweights(self, input_dim):
+        a = self.product_weights_const_interpolant
+        q = self.product_weights_decay_interpolant
         c = EllipticProblemFE.c
         p = 1/2.2
         delta = 1e-6
         sigma = 1
         llambda = 1/(2/p - 1 - 2*sigma - 4*delta)
         touchard_poly = get_touchard_polynomial(sigma)
-        return [(((j*sigma)**sigma*touchard_poly(Experiment_FEMWeightedNorm.b(j, c, q)))**2/(2*np.exp(1/np.e)*zeta(2*llambda)))**(1/(1+llambda)) for j in range(1,dim+1)]
-
-    def construct_design(self, n : int, dim : int):
-        """
-        Returns a collection of self.num_design_shifts many sets of design points of the type self.type_design_points.
-        
-        The type self.type_design_points can be one of 'mc' (Monte Carlo), 'lattice' (QMC/lattice) and 'digital_net' (QMC/digital net).
-        The name self.num_design_shifts suggests that the code is used with lattices, but but several sets of design points could also 
-        be generated with digital nets and Monte Carlo points with different meanings (see qmcpy documentation for digital nets). 
-        Args:
-            n   : Number of points to construct. For lattices and digital nets, n must be a power of 2.
-            dim : Dimension of the points constructed.
-        Returns:
-            design : Array of design points. The first index differentiates sets of design points, the second index points and the third index components.
-        """
-        type_design_points = self.type_design_points.lower()
-        if type_design_points not in ['lattice', 'digital_net', 'mc']:
-            raise TypeError("Unknown type of design points. self.type_design_points must be one of ['lattice', 'digital_net', 'mc'].")
-        # lattice
-        if type_design_points == 'lattice':
-            lattice = qmcpy.Lattice(dimension=dim, replications=self.num_design_shifts)
-            design = lattice(n)
-        # digital net
-        elif type_design_points == 'digital_net':
-            digital_net = qmcpy.DigitalNetB2(dimension=dim, replications=self.num_design_shifts)
-            design = digital_net(n)
-        # monte carlo
-        elif type_design_points == 'mc':
-            rng = np.random.default_rng()
-            design = rng.uniform(0, 1, size=(self.num_design_shifts, n, dim))
-        return design
+        return [a*(((j*sigma)**sigma*touchard_poly(Experiment_FEMWeightedNorm.b(j, c, q)))**2/(2*np.exp(1/np.e)*zeta(2*llambda)))**(1/(1+llambda)) for j in range(1,input_dim+1)]
 
     @staticmethod
     def psi(y, alpha):
@@ -389,7 +342,7 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
         # generate qmc points sets. one for each error shift
         num_design_shifts = self.num_design_shifts
         num_error_shifts = self.num_error_shifts
-        num_error_samples = 2**int(self.experiment_data.get("error_samples"))
+        num_error_samples = 2**int(self.experiment_data.get("error_samples_log2"))
         errsample_point_sets = qmcpy.Lattice(dimension=input_dim, replications=self.num_error_shifts)(num_error_samples, warn=False)
         # choose alpha for weighted norm according to [1, Chapter 4]
         c = EllipticProblemFE.c
@@ -541,7 +494,7 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
             target = self._current_target
             norm = target.kernel_norm()
             errors_squared = [
-                interpolants[des_shift, 0].error_L2squared(target, 2**int(self.error_samples), qmc_shifts=self.num_error_shifts, normalisation=norm)
+                interpolants[des_shift, 0].error_L2squared(target, 2**int(self.error_samples_log2), qmc_shifts=self.num_error_shifts, normalisation=norm)
                 for des_shift in range(interpolants.shape[0])
                 ]
             return np.sqrt(np.mean(errors_squared))
@@ -552,7 +505,7 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
         # generate qmc points sets. one for each error shift
         num_design_shifts = self.num_design_shifts
         num_error_shifts = self.num_error_shifts
-        num_error_samples = 2**int(self.experiment_data.get("error_samples"))
+        num_error_samples = 2**int(self.experiment_data.get("error_samples_log2"))
         errsample_point_sets = qmcpy.Lattice(dimension=input_dim, replications=self.num_error_shifts)(num_error_samples, warn=False)
         # pull points to [alpha,1-alpha]^s
         errsample_point_sets = errsample_point_sets*(1-2*self.alpha) 
