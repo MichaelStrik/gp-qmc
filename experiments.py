@@ -145,7 +145,7 @@ class AbstractExperiment(ABC):
             try:
                 if isinstance(done, WorkerError):
                     raise RuntimeError(f"A worker process failed with the following traceback:\n{done.traceback_str}")
-                if len(done) == 2: # TODO this fix is not pretty, may change later
+                if len(done) == 2: # NOTE this way of inferring the task type is not pretty, may change later
                     # comes from evaluate_target_task
                     ydesign, idx_design_set = done
                     for idx_outdim in range(output_dim):
@@ -455,6 +455,40 @@ class Experiment_FEMWeightedNorm(AbstractExperiment):
 
 
 
+class Experiment_BVP_QOI(AbstractQMCPointProdWeightExperiment):
+    def __init__(self, experiment_data):
+        super().__init__(experiment_data, error_length=1, scalar_target=True)
+        self.product_weights_decay_target       = experiment_data["product_weights_decay_target"]
+        self.product_weights_decay_interpolant  = experiment_data["product_weights_decay_interpolant"]
+        self.product_weights_const_interpolant  = experiment_data["product_weights_const_interpolant"]
+        self.num_error_shifts   = experiment_data["num_error_shifts"]
+        self.error_samples_log2 = experiment_data["error_samples_log2"]
+        self.kernel_class = experiment_data["kernel_class"]
+
+    def kernel_prodweights(self, input_dim):
+        a = self.product_weights_const_interpolant
+        q = self.product_weights_decay_interpolant
+        return np.array([a/j**q for j in range(1, input_dim+1)])
+
+    def instantiate_target(self, input_dim, output_dim):
+        return EllipticProblemQOI(input_dim, q=self.product_weights_decay_target)
+
+    def determine_output_dim(self, input_dim):
+        return 1
+
+    def compute_error(self, interpolants, input_dim):
+        Q_sa = 0
+        target = self.instantiate_target(input_dim, output_dim=self.determine_output_dim(input_dim))
+        k = self.error_samples_log2
+        for des_shift in range(self.num_design_shifts):
+            interpolant = interpolants[des_shift,0]
+            Q_sa += interpolant.error_L2squared(target, Nsamples=2**k, qmc_shifts=self.num_error_shifts, normalisation=None)
+        Q_sa /= self.num_design_shifts
+
+        return np.sqrt(Q_sa)
+
+    
+
 class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
     """
     Interpolation of random linear combinations of kernel functions (TestFunction). For every dimension, num_test_functions
@@ -611,6 +645,12 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
 
 def run_feminterpolation_experiment_new(exp_data):
     experiment = Experiment_FEMWeightedNorm(exp_data)
+    experiment.run_experiment()
+    return experiment.obtain_result()
+
+
+def run_bvp_qoi_experiment(exp_data):
+    experiment = Experiment_BVP_QOI(exp_data)
     experiment.run_experiment()
     return experiment.obtain_result()
 

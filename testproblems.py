@@ -180,7 +180,7 @@ class EllipticProblemQOI:
     
     
     # call
-    def __call__(self, y):
+    def __call__(self, y, threadlimit=cpu_count()-1):
         if y.ndim == 1:
             y = y[np.newaxis,:]
             y_rows = 1
@@ -202,7 +202,7 @@ class EllipticProblemQOI:
             res = quad(u_sol, a=1/8, b=3/8)[0]
             return idx, res
         processes = []
-        N_PROCESSES = cpu_count() - 1
+        N_PROCESSES = max(threadlimit, 1)
         task_queue = Queue()
         done_queue = Queue()
         TASKS = [(calc_qoi, (row_idx, y_row)) for row_idx, y_row in enumerate(y)]
