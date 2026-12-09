@@ -271,7 +271,7 @@ class Experiment_FEM(AbstractQMCPointProdWeightExperiment):
     Implements an experiment for the interpolation of finite element solutions of the PDE-class EllipticProblemFE.
 
     Two error criteria are computed: \sqrt{\int_{[0,1]^s} \psi(y)^2 ||u_sh(y) - u_shn(y)||^2 dy} where || \cdot || is the L2 or energy norm on the physical
-    domain. The weight function psi is used if the experiment configuration sets weighted_norm to true, otherwise psi = 1 (default).
+    domain. The weight function psi is used if the coefficients are lognormal, i.e. if stochastic_transform is lognormal, otherwise psi=1.
 
     Attributes:
         stochastic_transform: A string specifying the stochastic transform used for the coefficient function. This information also determines its type.
@@ -294,7 +294,6 @@ class Experiment_FEM(AbstractQMCPointProdWeightExperiment):
         self.kernel_class = experiment_data.get("kernel_class")
         # error
         self.num_error_shifts   = experiment_data.get("num_error_shifts")
-        self.weighted_norm      = experiment_data.get("weighted_norm", False) # weight L2/energy errors with psi
 
     def instantiate_target(self, input_dim, output_dim):
         """Returns a target instance for a given dimension dim. This method can be overriden for adaption to the specific interface of target_class."""
@@ -347,7 +346,7 @@ class Experiment_FEM(AbstractQMCPointProdWeightExperiment):
         num_error_samples = 2**int(self.experiment_data.get("error_samples_log2"))
         errsample_point_sets = qmcpy.Lattice(dimension=input_dim, replications=self.num_error_shifts)(num_error_samples, warn=False)
         # choose alpha for weighted norm according to [1, Chapter 4]; alpha = 0 gives psi = 1 (unweighted)
-        if self.weighted_norm:
+        if self.stochastic_transform.lower() == "lognormal":
             c = EllipticProblemFE.c
             q = self.product_weights_decay_target
             b = np.array([c*j**(-q) for j in range(1, input_dim+1)])
