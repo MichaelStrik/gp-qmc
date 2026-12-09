@@ -462,9 +462,11 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
         super().__init__(experiment_data, error_length=error_length, scalar_target=True)
         self.num_anchors        = experiment_data.get("num_anchors")
         self.num_test_functions = experiment_data.get("num_test_functions")
-        self.weights_decay      = experiment_data.get("weights_decay")
+        self.product_weights_decay_target       = experiment_data["product_weights_decay_target"]
+        self.product_weights_decay_interpolant  = experiment_data["product_weights_decay_interpolant"]
+        self.product_weights_const_interpolant  = experiment_data["product_weights_const_interpolant"]
         self.num_error_shifts   = experiment_data.get("num_error_shifts", 10)
-        self.error_samples      = experiment_data.get("error_samples", 10) # log2 of number of error samples
+        self.error_samples_log2 = experiment_data.get("error_samples_log2", 10) # log2 of number of error samples
         self.alpha              = experiment_data.get("alpha")
         if self.alpha <= 0 or self.alpha >1/2:
             raise ValueError("alpha must be in (0,1/2].")
@@ -476,7 +478,15 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
         self._current_target   = None
 
     def kernel_prodweights(self, input_dim):
-        return [1/j**self.weights_decay for j in range(1, input_dim+1)]
+        """Product weights of the kernel used for interpolation."""
+        a = self.product_weights_const_interpolant
+        q = self.product_weights_decay_interpolant
+        return np.array([a/j**q for j in range(1, input_dim+1)])
+
+    def target_prodweights(self, input_dim):
+        """Product weights of the kernel entering the test functions (targets)."""
+        q = self.product_weights_decay_target
+        return np.array([1/j**q for j in range(1, input_dim+1)])
 
     def instantiate_target(self, input_dim, output_dim):
         """Returns the test function currently under consideration, as set by run_experiment."""
@@ -505,7 +515,7 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
         # generate qmc points sets. one for each error shift
         num_design_shifts = self.num_design_shifts
         num_error_shifts = self.num_error_shifts
-        num_error_samples = 2**int(self.experiment_data.get("error_samples_log2"))
+        num_error_samples = 2**int(self.error_samples_log2)
         errsample_point_sets = qmcpy.Lattice(dimension=input_dim, replications=self.num_error_shifts)(num_error_samples, warn=False)
         # pull points to [alpha,1-alpha]^s
         errsample_point_sets = errsample_point_sets*(1-2*self.alpha) 
@@ -574,8 +584,8 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
             for idx_idim, input_dim in enumerate(dim_list):
                 print(f"\tdim {input_dim}")
                 # draw the test functions once per dimension, reuse them for all n
-                kernel  = self.instantiate_kernel(input_dim)
-                targets = [TestFunction(kernel, input_dim, self.num_anchors) for _ in range(T)]
+                target_kernel = self.kernel_class(input_dim, weights_dimension=self.target_prodweights(input_dim))
+                targets = [TestFunction(target_kernel, input_dim, self.num_anchors) for _ in range(T)]
                 for idx_n, n in enumerate(Ndesign_list):
                     print(f"\t\tn {n}")
                     timestamp = time.time()
