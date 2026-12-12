@@ -537,7 +537,7 @@ class Experiment_KernelCombinations(AbstractQMCPointProdWeightExperiment):
                     # compute errors
                     for idx, point in enumerate(errsample_point_subset):
                         err  = np.abs(target(point) - interpolants[des_shift,0](point))
-                        sup_local = np.maximum(sup_local, err)
+                        sup_local = np.max(np.maximum(sup_local, err))
                         pvar = interpolants[des_shift,0].posterior_variance(point)
                         sum_L2_pvar_local += pvar
                     ret = (sup_local, sum_L2_pvar_local)
